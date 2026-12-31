@@ -1,0 +1,29 @@
+{
+  "name": "dsh-quota-pill",
+  "version": "0.1.0",
+  "description": "DSH 聊天输入栏额度 pill：ZCode 免费 plan / GLM Coding Plan（5小时·周·月）/ DeepSeek 余额。",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "name": "Quota Pill",
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    }
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: quota-pill
+      name: 'dsh-quota-pill'
+      config: {}
