@@ -4,7 +4,8 @@
  * 在聊天输入栏下方（`conversation.composer.dock`，宿主 activity/usage pill
  * 同一排）追加一颗额度 pill：显示当前链路的额度摘要，点击在 pill 正上方
  * 弹出明细面板（视觉规格对齐宿主 Token 用量弹窗 stat-dialog）。
- * 数据来自同源 `/api/quota-pill/summary`（Host 侧 index.js）。
+ * 数据来自同源 `/api/quota-pill/summary`（Host 侧 index.js）；Trae / WorkBuddy / Grok
+ * 三个插件额度源由客户端同源读取各插件自己的 `/plugins/...` 路由（见 EXTRA_ROUTES）。
  *
  * ## 定位方式（重要，勿改回 portal）
  *
@@ -15,7 +16,8 @@
  * ## 展示规则
  *
  * - 只显示与当前会话模型计费链路相关的源（DeepSeek 模型只看 DeepSeek，
- *   GLM/ZCode 模型只看 GLM 体系）；模型路由未知时退回显示全部源；
+ *   GLM/ZCode 模型只看 GLM 体系，Trae/WorkBuddy/Grok/Gemini 各看各的路由名）；
+ *   模型路由未知时退回显示全部源；
  * - 切换模型（路由变化）立即绕 Host 缓存刷新；
  * - 面板结构：标题行（标题+右侧总值）→ 分隔线 → dl 网格明细（dt 左 dd 右，
  *   窗口行附内联占用条）→ 底部更新时间+刷新；
@@ -38,6 +40,14 @@ window.__ModuleLoader__.load({
     const SLOT = 'conversation.composer.dock'
     const API = '/api/quota-pill/summary'
     const POLL_MS = 60_000
+    /** 插件侧额度路由（同源、走当前 GUI 会话认证）；由 Host summary 的 pluginSources 控制开关。 */
+    const EXTRA_ROUTES = {
+      trae: (region) => `/plugins/dsh-connect-trae/account-credits?region=${encodeURIComponent(region || 'cn')}`,
+      workbuddy: (region) => `/plugins/dsh-connect-workbuddy/account-credits?region=${encodeURIComponent(region || 'cn')}`,
+      grok: () => '/plugins/dsh-grok-kit/quota',
+    }
+    /** 插件额度源客户端缓存时长：插件额度上游多按账号逐个回源，轮询不必每次都打。 */
+    const EXTRAS_TTL_MS = 120_000
 
     const CSS = `
       .qpi-host{display:inline-flex;align-items:center;min-width:0}
@@ -102,11 +112,117 @@ window.__ModuleLoader__.load({
       return `${Math.round(hours / 24)}天后重置`
     }
 
+    /** 通用积分/额度数值格式化：保留至多两位小数并去掉多余的 0。 */
+    function formatCredits(value) {
+      if (!Number.isFinite(value)) return ''
+      const rounded = Math.round(value * 100) / 100
+      return String(rounded)
+    }
+
+    async function fetchSameOriginJson(path) {
+      try {
+        const response = await fetch(path, { credentials: 'same-origin', headers: { accept: 'application/json' } })
+        if (!response.ok) return null
+        return await response.json()
+      } catch {
+        return null
+      }
+    }
+
+    /** Trae account-credits 响应 → 内部源形状；无账号/无积分数据 → null（隐藏该源）。 */
+    function normalizeTrae(payload) {
+      if (payload === null || typeof payload !== 'object' || !Array.isArray(payload.accounts)) return null
+      const accounts = []
+      for (const account of payload.accounts) {
+        if (account === null || typeof account !== 'object') continue
+        accounts.push({
+          name: typeof account.accountName === 'string' && account.accountName.length > 0 ? account.accountName : '账号',
+          selected: account.selected === true,
+          credits: typeof account.generalAvailable === 'number' && Number.isFinite(account.generalAvailable) ? account.generalAvailable : undefined,
+        })
+      }
+      if (accounts.length === 0 || accounts.every((account) => account.credits === undefined)) return null
+      return { kind: 'trae', accounts }
+    }
+
+    /** WorkBuddy account-credits 响应 → 内部源形状；无账号/无积分数据 → null。 */
+    function normalizeWorkbuddy(payload) {
+      if (payload === null || typeof payload !== 'object' || !Array.isArray(payload.accounts)) return null
+      const accounts = []
+      for (const account of payload.accounts) {
+        if (account === null || typeof account !== 'object') continue
+        accounts.push({
+          name: typeof account.accountName === 'string' && account.accountName.length > 0 ? account.accountName : '账号',
+          selected: account.selected === true,
+          credits: typeof account.credits === 'number' && Number.isFinite(account.credits) ? account.credits : undefined,
+          nearestExpiryMs: typeof account.nearestExpiryMs === 'number' && Number.isFinite(account.nearestExpiryMs) ? account.nearestExpiryMs : undefined,
+        })
+      }
+      if (accounts.length === 0 || accounts.every((account) => account.credits === undefined)) return null
+      return { kind: 'workbuddy', accounts }
+    }
+
+    /** dsh-grok-kit /quota 快照 → 内部源形状；未登录 → null；不可用/错误 → ⚠ 源。 */
+    function normalizeGrok(payload) {
+      if (payload === null || typeof payload !== 'object') return null
+      const state = payload.state
+      if (state === 'signed-out') return null
+      const resetAt = typeof payload.resetAt === 'string' ? Date.parse(payload.resetAt) : NaN
+      const base = {
+        kind: 'grok',
+        state,
+        period: typeof payload.period === 'string' ? payload.period : undefined,
+        plan: typeof payload.plan === 'string' && payload.plan.length > 0 ? payload.plan : undefined,
+        prepaidBalanceUsd: typeof payload.prepaidBalanceUsd === 'number' && Number.isFinite(payload.prepaidBalanceUsd) ? payload.prepaidBalanceUsd : undefined,
+        resetAt: Number.isFinite(resetAt) ? resetAt : undefined,
+      }
+      if (state === 'available') {
+        const used = Number(payload.usedPercent)
+        const remaining = Number(payload.remainingPercent)
+        if (!Number.isFinite(used) || !Number.isFinite(remaining)) return null
+        return { ...base, usedPercent: used, remainingPercent: remaining }
+      }
+      if (state === 'partial') return base
+      // unavailable / error：按上游不可用展示 ⚠（不整颗消失，可感知故障）。
+      return { kind: 'grok', error: typeof payload.reason === 'string' && payload.reason.length > 0 ? payload.reason : 'unavailable' }
+    }
+
+    function traeLine(source) {
+      const accounts = Array.isArray(source.accounts) ? source.accounts : []
+      const chosen = accounts.find((account) => account.selected && Number.isFinite(account.credits)) ?? accounts.find((account) => Number.isFinite(account.credits))
+      return chosen === undefined ? null : `Trae ${formatCredits(chosen.credits)}`
+    }
+
+    function workbuddyLine(source) {
+      const accounts = Array.isArray(source.accounts) ? source.accounts : []
+      const chosen = accounts.find((account) => account.selected && Number.isFinite(account.credits)) ?? accounts.find((account) => Number.isFinite(account.credits))
+      return chosen === undefined ? null : `WorkBuddy ${formatCredits(chosen.credits)}`
+    }
+
+    function grokLine(source) {
+      if (source.state === 'available' && Number.isFinite(source.remainingPercent)) {
+        return `Grok 余${Math.round(source.remainingPercent)}%`
+      }
+      if (Number.isFinite(source.prepaidBalanceUsd)) return `Grok $${source.prepaidBalanceUsd.toFixed(2)}`
+      return null
+    }
+
+    function geminiLine(source) {
+      const buckets = Array.isArray(source.buckets) ? source.buckets : []
+      const fractions = buckets.map((bucket) => bucket.remainingFraction).filter((value) => Number.isFinite(value))
+      if (fractions.length === 0) return null
+      return `Gemini 余${Math.round(Math.min(...fractions) * 100)}%`
+    }
+
     const SOURCE_TITLES = {
       'zcode-free': 'ZCode 免费 plan',
       'bigmodel-coding-plan': 'GLM Coding Plan',
       'deepseek-account': 'DeepSeek 账号',
       deepseek: 'DeepSeek 开放平台',
+      trae: 'Trae 额度',
+      workbuddy: 'WorkBuddy 积分',
+      grok: 'Grok 额度',
+      gemini: 'Gemini 额度',
     }
 
     /** 判断某个源是否属于「当前会话模型」的计费链路。 */
@@ -115,6 +231,14 @@ window.__ModuleLoader__.load({
       const lowered = routeName.toLowerCase()
       const isDeepseekRoute = lowered.includes('deepseek')
       const isGlmRoute = lowered.includes('zcode') || lowered.includes('bigmodel') || lowered.includes('glm')
+      const isTraeRoute = lowered.includes('trae')
+      const isWorkbuddyRoute = lowered.includes('workbuddy')
+      const isGrokRoute = lowered.includes('grok') || lowered.includes('xai')
+      const isGeminiRoute = lowered.includes('gemini') || lowered.includes('google')
+      if (source.kind === 'trae') return isTraeRoute
+      if (source.kind === 'workbuddy') return isWorkbuddyRoute
+      if (source.kind === 'grok') return isGrokRoute
+      if (source.kind === 'gemini') return isGeminiRoute
       if (source.kind === 'deepseek-account' || source.kind === 'deepseek') return isDeepseekRoute
       if (source.kind === 'zcode-free' || source.kind === 'bigmodel-coding-plan') return isGlmRoute
       return true
@@ -245,15 +369,81 @@ window.__ModuleLoader__.load({
           rows: [{ dt: '剩余', dd: detail.join(' · ') || '', bar: usedPct, warn: usedPct !== undefined && usedPct >= WARN_AT }],
         }
       }
+      if (source.kind === 'trae' || source.kind === 'workbuddy') {
+        const accounts = Array.isArray(source.accounts) ? source.accounts : []
+        const label = source.kind === 'trae' ? '通用积分' : '积分'
+        const rows = []
+        for (const account of accounts) {
+          if (!Number.isFinite(account.credits)) continue
+          const detail = [`${label} ${formatCredits(account.credits)}`]
+          if (source.kind === 'workbuddy' && Number.isFinite(account.nearestExpiryMs) && account.nearestExpiryMs > 0) {
+            detail.push(`最近到期 ${formatReset(account.nearestExpiryMs)}`)
+          }
+          rows.push({ dt: account.selected ? `${account.name}（当前）` : account.name, dd: detail.join(' · ') })
+        }
+        const chosen = accounts.find((account) => account.selected && Number.isFinite(account.credits)) ?? accounts.find((account) => Number.isFinite(account.credits))
+        if (rows.length === 0 || chosen === undefined) return null
+        return { headValue: formatCredits(chosen.credits), rows }
+      }
+      if (source.kind === 'grok') {
+        if (source.state === 'available') {
+          const periodLabel = source.period === 'week' ? '每周窗口' : source.period === 'month' ? '每月窗口' : source.period === 'subscription' ? '订阅窗口' : '额度窗口'
+          const used = Math.round(source.usedPercent)
+          const remaining = Math.round(source.remainingPercent)
+          const rows = [{
+            dt: periodLabel,
+            dd: `已用 ${used}% · 剩余 ${remaining}%`,
+            bar: source.usedPercent,
+            warn: source.usedPercent >= WARN_AT,
+          }]
+          if (source.plan !== undefined) rows.push({ dt: '套餐', dd: source.plan })
+          if (source.prepaidBalanceUsd !== undefined) rows.push({ dt: '预付余额', dd: `$${source.prepaidBalanceUsd.toFixed(2)}` })
+          if (source.resetAt !== undefined) rows.push({ dt: '重置时间', dd: formatReset(source.resetAt) })
+          return { headValue: `${remaining}% 剩余`, rows }
+        }
+        if (source.state === 'partial') {
+          const rows = []
+          if (source.plan !== undefined) rows.push({ dt: '套餐', dd: source.plan })
+          if (source.prepaidBalanceUsd !== undefined) rows.push({ dt: '预付余额', dd: `$${source.prepaidBalanceUsd.toFixed(2)}` })
+          if (rows.length === 0) rows.push({ dt: 'Grok', dd: '额度部分可用（剩余比例未返回）' })
+          return { headValue: null, rows }
+        }
+        return null
+      }
+      if (source.kind === 'gemini') {
+        const buckets = Array.isArray(source.buckets) ? source.buckets : []
+        const rows = []
+        let minRemaining
+        for (const bucket of buckets) {
+          if (!Number.isFinite(bucket.remainingFraction)) continue
+          const remaining = Math.round(bucket.remainingFraction * 100)
+          const used = Math.max(0, 100 - remaining)
+          const detail = [`剩余 ${remaining}%`]
+          if (Number.isFinite(bucket.resetAt) && bucket.resetAt > 0) detail.push(formatReset(bucket.resetAt))
+          if (bucket.tokenType === 'REQUESTS') detail.push('请求次数')
+          rows.push({
+            dt: typeof bucket.modelId === 'string' ? bucket.modelId.replace(/^models\//, '') : 'Gemini',
+            dd: detail.join(' · '),
+            bar: used,
+            warn: used >= WARN_AT,
+          })
+          if (minRemaining === undefined || remaining < minRemaining) minRemaining = remaining
+        }
+        if (rows.length === 0) return null
+        return { headValue: minRemaining !== undefined ? `余 ${minRemaining}%` : null, rows }
+      }
       return null
     }
 
     function Pill({ sessionId, useSessions }) {
       const [data, setData] = useState(undefined)
+      /** 插件侧额度源快照：{ trae?, workbuddy?, grok? }，由同源路由实时读取。 */
+      const [extras, setExtras] = useState({})
       const [busy, setBusy] = useState(false)
       const [open, setOpen] = useState(false)
       const anchorRef = useRef(null)
       const aliveRef = useRef(true)
+      const extrasRef = useRef({ at: 0, map: {} })
 
       /**
        * 当前会话选中的模型路由（provider/model）。composer.dock 槽位把
@@ -278,6 +468,38 @@ window.__ModuleLoader__.load({
           const response = await fetch(`${API}${refresh ? '?refresh=1' : ''}`)
           const payload = await response.json()
           if (aliveRef.current && payload !== null && typeof payload === 'object') setData(payload)
+          // 插件侧额度源（Trae / WorkBuddy / Grok）：同源读各插件自己的路由。
+          // Host 的 summary 下发 pluginSources 开关与区域；旧 Host 无此字段时按默认（全部启用、cn）处理。
+          const now = Date.now()
+          const pluginCfg = payload !== null && typeof payload === 'object' && payload.pluginSources !== null && typeof payload.pluginSources === 'object'
+            ? payload.pluginSources
+            : {}
+          const stale = refresh || extrasRef.current.at === 0 || now - extrasRef.current.at >= EXTRAS_TTL_MS
+          if (stale) {
+            const next = { ...extrasRef.current.map }
+            const jobs = []
+            const traeCfg = pluginCfg.trae ?? { enabled: true, region: 'cn' }
+            if (traeCfg.enabled === true) {
+              jobs.push(fetchSameOriginJson(EXTRA_ROUTES.trae(traeCfg.region)).then((value) => { next.trae = normalizeTrae(value) }))
+            } else {
+              delete next.trae
+            }
+            const workbuddyCfg = pluginCfg.workbuddy ?? { enabled: true, region: 'cn' }
+            if (workbuddyCfg.enabled === true) {
+              jobs.push(fetchSameOriginJson(EXTRA_ROUTES.workbuddy(workbuddyCfg.region)).then((value) => { next.workbuddy = normalizeWorkbuddy(value) }))
+            } else {
+              delete next.workbuddy
+            }
+            const grokCfg = pluginCfg.grok ?? { enabled: true }
+            if (grokCfg.enabled === true) {
+              jobs.push(fetchSameOriginJson(EXTRA_ROUTES.grok()).then((value) => { next.grok = normalizeGrok(value) }))
+            } else {
+              delete next.grok
+            }
+            await Promise.all(jobs)
+            extrasRef.current = { at: Date.now(), map: next }
+            if (aliveRef.current) setExtras(next)
+          }
         } catch {
           // 网络失败：保留上一次数据，下次轮询再试。
         } finally {
@@ -320,9 +542,14 @@ window.__ModuleLoader__.load({
       }, [open])
 
       const sources = useMemo(() => {
-        if (data === undefined || data === null || data.ok !== true) return []
-        return Array.isArray(data.sources) ? data.sources : []
-      }, [data])
+        const base = data !== undefined && data !== null && data.ok === true && Array.isArray(data.sources) ? data.sources : []
+        const extraList = []
+        for (const key of ['trae', 'workbuddy', 'grok']) {
+          const value = extras[key]
+          if (value !== undefined && value !== null) extraList.push(value)
+        }
+        return [...base, ...extraList]
+      }, [data, extras])
 
       /** Host 正在后台重采的源组（stale-while-revalidate 更新中）。 */
       const refreshingGroups = useMemo(() =>
@@ -358,6 +585,10 @@ window.__ModuleLoader__.load({
           else if (source.kind === 'bigmodel-coding-plan') text = bigmodelLine(source)
           else if (source.kind === 'deepseek-account') text = accountLine(source)
           else if (source.kind === 'deepseek') text = deepseekLine(source)
+          else if (source.kind === 'trae') text = traeLine(source)
+          else if (source.kind === 'workbuddy') text = workbuddyLine(source)
+          else if (source.kind === 'grok') text = grokLine(source)
+          else if (source.kind === 'gemini') text = geminiLine(source)
           if (text !== null && text !== undefined && text.length > 0) {
             lines.push({ source, text })
           }

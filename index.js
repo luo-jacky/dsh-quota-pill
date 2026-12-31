@@ -3,8 +3,8 @@
  *
  * ## 职责
  *
- * 只做一件事：在 `/api/quota-pill/summary` 上并行拉三类额度并缓存，
- * 供客户端（client.js，conversation.composer.dock 里的 pill）轮询：
+ * 在 `/api/quota-pill/summary` 上并行拉额度并缓存，供客户端
+ * （client.js，conversation.composer.dock 里的 pill）轮询：
  *
  * 1. ZCode 免费 plan（~/.dsh/zcode-start-plan/accounts.db 里 zcode_jwt 形态凭据）
  *    → GET {origin}/api/v1/zcode-plan/billing/balance（需 X-Device-Mid）
@@ -12,6 +12,12 @@
  *    → GET https://bigmodel.cn/api/monitor/usage/quota/limit（逆向自官网用量页，非官方文档接口）
  * 3. DeepSeek 开放平台（env / Config key）
  *    → GET https://api.deepseek.com/user/balance（官方文档接口）
+ * 4. Google Gemini（读 ~/.gemini/oauth_creds.json，Gemini CLI OAuth）
+ *    → POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota（Code Assist 内部接口）
+ *
+ * Trae（dsh-connect-trae）、WorkBuddy（dsh-connect-workbuddy）、Grok（dsh-grok-kit）
+ * 的额度不走 Host：它们各自在同源 `/plugins/<插件>/...` 路由上用 GUI 会话鉴权，
+ * 由 Client 直接同源 fetch（summary 的 pluginSources 只下发开关与区域）。
  *
  * ## 为什么不直接复用 dsh-zcode-startplan 的代码
  *
@@ -51,6 +57,26 @@ const DEFAULT_CONFIG = Object.freeze({
   deepseekApiKey: '',
   /** BigModel Coding Plan API key 字面量（自动发现失败时的兜底）。 */
   bigmodelApiKey: '',
+  /** 是否显示 Trae（dsh-connect-trae）额度源；额度由客户端经该插件同源路由读取。 */
+  trae: true,
+  /** Trae 账号所在区域面板：cn / ai / enterprise。 */
+  traeRegion: 'cn',
+  /** 是否显示 WorkBuddy（dsh-connect-workbuddy）积分源；额度由客户端经该插件同源路由读取。 */
+  workbuddy: true,
+  /** WorkBuddy 账号区域：cn / global。 */
+  workbuddyRegion: 'cn',
+  /** 是否显示 Grok（dsh-grok-kit）额度源；额度由客户端经该插件同源路由读取。 */
+  grok: true,
+  /** 是否显示 Google Gemini 额度源（读 Gemini CLI 的 OAuth 凭据，走 Code Assist retrieveUserQuota）。 */
+  gemini: true,
+  /** Gemini CLI OAuth 凭据文件路径（留空 = ~/.gemini/oauth_creds.json）。 */
+  geminiOauthFile: '',
+  /** Gemini Cloud Code 项目 id（留空 = 环境变量或自动 loadCodeAssist 解析）。 */
+  geminiProject: '',
+  /** Gemini OAuth 客户端 id（自动 refresh_token 换新所需；留空读取环境变量 GEMINI_OAUTH_CLIENT_ID）。 */
+  geminiClientId: '',
+  /** Gemini OAuth 客户端 secret（留空读取环境变量 GEMINI_OAUTH_CLIENT_SECRET）。 */
+  geminiClientSecret: '',
   /** summary 缓存毫秒数（客户端 60s 轮询，缓存 55s 恰好每次轮询最多回源一次）。 */
   cacheMs: 55_000,
 })
@@ -64,13 +90,23 @@ export function resolveConfig(raw) {
   if (typeof out.deepseekApiKeyEnv !== 'string') out.deepseekApiKeyEnv = DEFAULT_CONFIG.deepseekApiKeyEnv
   if (typeof out.deepseekApiKey !== 'string') out.deepseekApiKey = DEFAULT_CONFIG.deepseekApiKey
   if (typeof out.bigmodelApiKey !== 'string') out.bigmodelApiKey = DEFAULT_CONFIG.bigmodelApiKey
+  if (typeof out.trae !== 'boolean') out.trae = DEFAULT_CONFIG.trae
+  if (typeof out.traeRegion !== 'string' || out.traeRegion.trim() === '') out.traeRegion = DEFAULT_CONFIG.traeRegion
+  if (typeof out.workbuddy !== 'boolean') out.workbuddy = DEFAULT_CONFIG.workbuddy
+  if (typeof out.workbuddyRegion !== 'string' || out.workbuddyRegion.trim() === '') out.workbuddyRegion = DEFAULT_CONFIG.workbuddyRegion
+  if (typeof out.grok !== 'boolean') out.grok = DEFAULT_CONFIG.grok
+  if (typeof out.gemini !== 'boolean') out.gemini = DEFAULT_CONFIG.gemini
+  if (typeof out.geminiOauthFile !== 'string') out.geminiOauthFile = DEFAULT_CONFIG.geminiOauthFile
+  if (typeof out.geminiProject !== 'string') out.geminiProject = DEFAULT_CONFIG.geminiProject
+  if (typeof out.geminiClientId !== 'string') out.geminiClientId = DEFAULT_CONFIG.geminiClientId
+  if (typeof out.geminiClientSecret !== 'string') out.geminiClientSecret = DEFAULT_CONFIG.geminiClientSecret
   if (!Number.isFinite(out.cacheMs) || out.cacheMs < 5_000) out.cacheMs = DEFAULT_CONFIG.cacheMs
   return out
 }
 
 export function validateConfig(value) {
   const out = resolveConfig(value)
-  for (const key of ['deepseekApiKeyEnv', 'deepseekApiKey', 'bigmodelApiKey']) {
+  for (const key of ['deepseekApiKeyEnv', 'deepseekApiKey', 'bigmodelApiKey', 'traeRegion', 'workbuddyRegion', 'geminiOauthFile', 'geminiProject', 'geminiClientId', 'geminiClientSecret']) {
     if (typeof out[key] !== 'string') throw new Error(`config.${key} 必须是字符串`)
   }
   if (!Number.isInteger(out.cacheMs) || out.cacheMs < 5_000) {
@@ -259,6 +295,193 @@ export async function fetchDeepseekBalance(apiKey) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Google Gemini 额度（Gemini CLI OAuth → cloudcode-pa retrieveUserQuota）
+ * ------------------------------------------------------------------ */
+
+const GEMINI_OAUTH_URL = 'https://oauth2.googleapis.com/token'
+const GEMINI_CLOUDCODE_BASE = 'https://cloudcode-pa.googleapis.com'
+/**
+ * OAuth 客户端的 client id/secret 不随本仓库分发（公共仓库的 secret 扫描会拦截）。
+ * 需要自动 refresh_token 换新时，由用户在配置里填 `geminiClientId` / `geminiClientSecret`
+ * （或环境变量 GEMINI_OAUTH_CLIENT_ID / GEMINI_OAUTH_CLIENT_SECRET）；
+ * 未配置时仍可直接使用 oauth_creds.json 里尚未过期的 access_token。
+ */
+
+/** access_token 内存缓存（refresh 后复用，避免每次 summary 刷新都打 token 端点）。 */
+let geminiTokenCache = { token: '', expiresAt: 0 }
+let geminiProjectCache = { token: '', project: '' }
+
+function geminiOauthFilePath(config) {
+  const configured = (config.geminiOauthFile || '').trim()
+  return configured.length > 0 ? configured : join(homedir(), '.gemini', 'oauth_creds.json')
+}
+
+async function readJsonFile(file) {
+  try {
+    const fs = await import('node:fs')
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+async function postJson(url, headers, body, timeoutMs = 20_000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    const text = await response.text()
+    let parsed = null
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      parsed = null
+    }
+    return { ok: response.ok, status: response.status, parsed, text }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function refreshGeminiAccessToken(refreshToken, clientId, clientSecret) {
+  if (typeof clientId !== 'string' || clientId.trim().length === 0) return ''
+  if (typeof clientSecret !== 'string' || clientSecret.trim().length === 0) return ''
+  const now = Date.now()
+  if (geminiTokenCache.token.length > 0 && geminiTokenCache.expiresAt > now + 60_000) {
+    return geminiTokenCache.token
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20_000)
+  try {
+    const form = new URLSearchParams({
+      client_id: clientId.trim(),
+      client_secret: clientSecret.trim(),
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+    })
+    const response = await fetch(GEMINI_OAUTH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      signal: controller.signal,
+    })
+    const parsed = await response.json().catch(() => null)
+    if (!response.ok || parsed === null || typeof parsed.access_token !== 'string') return ''
+    const expiresIn = typeof parsed.expires_in === 'number' && Number.isFinite(parsed.expires_in) ? parsed.expires_in : 1800
+    geminiTokenCache = { token: parsed.access_token, expiresAt: now + expiresIn * 1000 }
+    return geminiTokenCache.token
+  } catch {
+    return ''
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 读 oauth_creds.json 得到可用 access_token；access_token 过期时用 refresh_token 换新（不落盘）。 */
+function geminiClientCredentials(config) {
+  return {
+    clientId: (config.geminiClientId || '').trim() || (process.env.GEMINI_OAUTH_CLIENT_ID || '').trim(),
+    clientSecret: (config.geminiClientSecret || '').trim() || (process.env.GEMINI_OAUTH_CLIENT_SECRET || '').trim(),
+  }
+}
+
+async function geminiAccessToken(creds, clientId, clientSecret) {
+  const now = Date.now()
+  if (typeof creds.access_token === 'string' && creds.access_token.length > 0) {
+    const expiry = typeof creds.expiry_date === 'number' ? creds.expiry_date : 0
+    if (expiry === 0 || expiry > now + 60_000) return creds.access_token
+  }
+  if (geminiTokenCache.token.length > 0 && geminiTokenCache.expiresAt > now + 60_000) return geminiTokenCache.token
+  if (typeof creds.refresh_token === 'string' && creds.refresh_token.length > 0) {
+    return refreshGeminiAccessToken(creds.refresh_token, clientId, clientSecret)
+  }
+  return typeof creds.access_token === 'string' ? creds.access_token : ''
+}
+
+async function geminiProjectId(config, accessToken) {
+  const configured = (config.geminiProject || '').trim() ||
+    (process.env.GOOGLE_CLOUD_PROJECT || '').trim() ||
+    (process.env.GOOGLE_CLOUD_PROJECT_ID || '').trim() ||
+    (process.env.GOOGLE_CLOUD_QUOTA_PROJECT || '').trim()
+  if (configured.length > 0) return configured
+  if (geminiProjectCache.token === accessToken && geminiProjectCache.project.length > 0) {
+    return geminiProjectCache.project
+  }
+  const response = await postJson(
+    `${GEMINI_CLOUDCODE_BASE}/v1internal:loadCodeAssist`,
+    {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'GeminiCLI/0.1.0 (dsh-quota-pill)',
+    },
+    { metadata: { ideType: 'IDE_UNSPECIFIED', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' } },
+  )
+  if (!response.ok || response.parsed === null) return ''
+  const raw = response.parsed.cloudaicompanionProject
+  const id = typeof raw === 'string' ? raw : (raw !== null && typeof raw === 'object' ? raw.id : '')
+  const project = typeof id === 'string' ? id.trim() : ''
+  if (project.length > 0) geminiProjectCache = { token: accessToken, project }
+  return project
+}
+
+/**
+ * Google Gemini 额度：Gemini CLI（Code Assist，免费层 / Google One AI 订阅）的
+ * `retrieveUserQuota` 接口，返回各模型剩余配额桶（remainingFraction 0..1）。
+ * 凭据缺失（未安装/未登录 Gemini CLI）→ undefined（静默隐藏）。
+ * 非公开文档接口，协议可能随 Google 更新变化；失败按上游不可用处理。
+ */
+export async function fetchGeminiQuota(oauthFile, config = {}) {
+  const creds = await readJsonFile(oauthFile)
+  if (creds === null || typeof creds !== 'object') return undefined
+  const { clientId, clientSecret } = geminiClientCredentials(config)
+  const accessToken = await geminiAccessToken(creds, clientId, clientSecret)
+  if (!accessToken) return undefined
+  const project = await geminiProjectId(config, accessToken)
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    'Content-Type': 'application/json',
+    'User-Agent': 'GeminiCLI/0.1.0 (dsh-quota-pill)',
+  }
+  const quotaUrl = `${GEMINI_CLOUDCODE_BASE}/v1internal:retrieveUserQuota`
+  let response = await postJson(quotaUrl, headers, project ? { project } : {})
+  if ((response.status === 401 || response.status === 403) && typeof creds.refresh_token === 'string' && creds.refresh_token.length > 0) {
+    // access_token 虽未过期但已被吊销/失效：强制刷新一次再试。
+    geminiTokenCache = { token: '', expiresAt: 0 }
+    const refreshed = await refreshGeminiAccessToken(creds.refresh_token, clientId, clientSecret)
+    if (refreshed.length > 0) {
+      headers.Authorization = `Bearer ${refreshed}`
+      response = await postJson(quotaUrl, headers, project ? { project } : {})
+    }
+  }
+  if (!response.ok || response.parsed === null) {
+    return { kind: 'gemini', error: response.status === 401 || response.status === 403 ? 'auth-failed' : 'upstream-unavailable' }
+  }
+  const buckets = []
+  for (const bucket of Array.isArray(response.parsed.buckets) ? response.parsed.buckets : []) {
+    if (bucket === null || typeof bucket !== 'object') continue
+    if (typeof bucket.modelId !== 'string' || bucket.modelId.length === 0) continue
+    const fraction = typeof bucket.remainingFraction === 'number' && Number.isFinite(bucket.remainingFraction)
+      ? Math.max(0, Math.min(1, bucket.remainingFraction))
+      : undefined
+    const resetAt = typeof bucket.resetTime === 'string' ? Date.parse(bucket.resetTime) : NaN
+    buckets.push({
+      modelId: bucket.modelId,
+      remainingFraction: fraction,
+      remainingAmount: typeof bucket.remainingAmount === 'string' ? bucket.remainingAmount : undefined,
+      tokenType: typeof bucket.tokenType === 'string' ? bucket.tokenType : undefined,
+      resetAt: Number.isFinite(resetAt) ? resetAt : undefined,
+    })
+  }
+  if (buckets.length === 0) return undefined
+  return { kind: 'gemini', buckets }
+}
+
+/* ------------------------------------------------------------------ *
  * 账号池凭据发现（只读 ~/.dsh/zcode-start-plan/accounts.db）
  * ------------------------------------------------------------------ */
 
@@ -429,13 +652,21 @@ function createSummaryService(config, log, getAccount) {
         return balance ?? { kind: 'deepseek', error: 'upstream-unavailable' }
       })
     }
+    if (config.gemini) {
+      map.set('gemini', async () => {
+        const file = geminiOauthFilePath(config)
+        if (!existsSync(file)) return undefined // 未安装/未登录 Gemini CLI：静默隐藏
+        const quota = await fetchGeminiQuota(file, config)
+        return quota ?? { kind: 'gemini', error: 'upstream-unavailable' }
+      })
+    }
     return map
   }
 
   /** 缓存快照：立即返回手里的全部数据（不等待任何回源）。 */
   function snapshot() {
     // 按 collectors 的声明顺序输出，保证 payload 稳定。
-    const order = ['deepseek-account', 'zcode-free', 'bigmodel-coding-plan', 'deepseek']
+    const order = ['deepseek-account', 'zcode-free', 'bigmodel-coding-plan', 'deepseek', 'gemini']
     const sources = []
     for (const kind of order) {
       const entry = cache.get(kind)
@@ -453,6 +684,12 @@ function createSummaryService(config, log, getAccount) {
       sources,
       fetchedAt: Math.max(0, ...[...cache.values()].map((entry) => entry.at)),
       refreshing: [...refreshing],
+      /** 插件侧额度源（客户端同源读取各插件自己的路由）：开关与区域由 Host 配置下发。 */
+      pluginSources: {
+        trae: { enabled: config.trae === true, region: config.traeRegion },
+        workbuddy: { enabled: config.workbuddy === true, region: config.workbuddyRegion },
+        grok: { enabled: config.grok === true },
+      },
     }
   }
 
@@ -549,8 +786,6 @@ export function apply(ctx, rawConfig) {
   }
 
   let accountService
-  /** webServer.register 返回的路由注销句柄；插件卸载/热重载时释放路由，避免旧实例占用导致新实例注册报 duplicate exact route。 */
-  let disposeRoute
   /** 本实例是否已卸载：延迟重试在卸载后不得再注册路由。 */
   let unloaded = false
   const service = createSummaryService(config, log, () => accountService)
@@ -576,41 +811,48 @@ export function apply(ctx, rawConfig) {
   /**
    * webServer 是可选注入：出现时挂路由，消失时自动撤销；
    * headless profile 没有 webServer 时插件仍然加载（只是面板数据无人消费）。
+   *
+   * 路由 disposer 必须交给作用域化的 webCtx.effect 托管：cordis 卸载插件时会
+   * 调用 effect 收集的清理函数；而 apply 返回的清理函数宿主不保证收集，旧路由
+   * 若永不释放，重新启用/热重载时新实例 register 会报 duplicate exact route。
    */
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], (webCtx) => {
+      webCtx.effect(() => () => {
+        unloaded = true
+      }, 'quota-pill: unload flag')
+
+      const route = {
+        kind: 'exact',
+        path: '/api/quota-pill/summary',
+        handler: async (req, res) => {
+          if (!isLoopbackRequest(req)) {
+            writeJson(res, 403, { ok: false, error: 'forbidden: loopback-only' })
+            return
+          }
+          try {
+            /** ?refresh=1：绕过缓存回源（客户端点击 pill 时用）。 */
+            const refresh = new URL(req.url ?? '/', 'http://localhost')
+              .searchParams.get('refresh') === '1'
+            if (refresh) service.invalidate()
+            writeJson(res, 200, await service.summary())
+          } catch (error) {
+            writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+          }
+        },
+      }
+
       /**
        * 注册 summary 路由。HMR/插件重新启用的时序竞态下，新实例的 apply 可能
        * 先于旧实例销毁运行，旧路由尚未释放，register 会报 duplicate exact route。
-       * 处理：注册前先释放本实例上一次持有的句柄；遇 duplicate 时延迟重试
-       * （最多 5 次、间隔递增），等旧实例完成销毁后接管路由。
+       * 处理：遇 duplicate 时延迟重试（最多 5 次、间隔递增），等旧实例完成
+       * 销毁后接管路由；register 成功后把返回的 disposer 交给 effect 托管。
        */
       const registerRoute = (attempt) => {
         if (unloaded) return
+        let routeDisposer
         try {
-          try { callDisposer(disposeRoute) } catch { /* 路由已不存在 */ }
-          disposeRoute = undefined
-          const routeDisposer = webCtx.webServer?.register?.({
-            kind: 'exact',
-            path: '/api/quota-pill/summary',
-            handler: async (req, res) => {
-              if (!isLoopbackRequest(req)) {
-                writeJson(res, 403, { ok: false, error: 'forbidden: loopback-only' })
-                return
-              }
-              try {
-                /** ?refresh=1：绕过缓存回源（客户端点击 pill 时用）。 */
-                const refresh = new URL(req.url ?? '/', 'http://localhost')
-                  .searchParams.get('refresh') === '1'
-                if (refresh) service.invalidate()
-                writeJson(res, 200, await service.summary())
-              } catch (error) {
-                writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
-              }
-            },
-          })
-          if (routeDisposer !== undefined && routeDisposer !== null) disposeRoute = routeDisposer
-          log('summary 路由已挂载（/api/quota-pill/summary）')
+          routeDisposer = webCtx.webServer?.register?.(route)
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           if (/duplicate/i.test(message) && attempt < 5) {
@@ -623,21 +865,29 @@ export function apply(ctx, rawConfig) {
           } catch {
             // 静默。
           }
+          return
         }
+        if (routeDisposer === undefined || routeDisposer === null) {
+          log('summary 路由已挂载（/api/quota-pill/summary）')
+          return
+        }
+        try {
+          /** effect 收集 disposer：本注入作用域销毁（插件卸载/热重载/服务撤下）时自动删除路由。 */
+          webCtx.effect(() => routeDisposer, 'quota-pill: /api/quota-pill/summary')
+        } catch {
+          // 作用域已失效（卸载过程中完成注册）：立即撤销，避免留下无主路由。
+          try { callDisposer(routeDisposer) } catch { /* 路由已不存在 */ }
+          return
+        }
+        log('summary 路由已挂载（/api/quota-pill/summary）')
       }
       registerRoute(0)
     })
   }
 
   return () => {
-    // 无长生命周期资源（缓存随 fiber 释放）；释放本实例注册的 HTTP 路由，
-    // 并置卸载标记阻止未触发的 duplicate 重试再注册。
+    // 兜底：幂等置卸载标记，阻止未触发的 duplicate 重试再注册。
+    // 路由由上面的 webCtx.effect 托管，插件卸载时 cordis 会调用它收集的 disposer。
     unloaded = true
-    try {
-      callDisposer(disposeRoute)
-    } catch {
-      // 路由已不存在时静默。
-    }
-    disposeRoute = undefined
   }
 }

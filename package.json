@@ -1,6 +1,6 @@
 {
   "name": "dsh-quota-pill",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DSH 聊天输入栏额度 pill：ZCode 免费 plan / GLM Coding Plan（5小时·周·月）/ DeepSeek 余额。",
   "type": "module",
   "license": "MIT",
