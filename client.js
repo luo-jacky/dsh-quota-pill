@@ -45,6 +45,7 @@ window.__ModuleLoader__.load({
       trae: (region) => `/plugins/dsh-connect-trae/account-credits?region=${encodeURIComponent(region || 'cn')}`,
       workbuddy: (region) => `/plugins/dsh-connect-workbuddy/account-credits?region=${encodeURIComponent(region || 'cn')}`,
       grok: () => '/plugins/dsh-grok-kit/quota',
+      agyLink: () => '/plugins/agy-link/status',
     }
     /** 插件额度源客户端缓存时长：插件额度上游多按账号逐个回源，轮询不必每次都打。 */
     const EXTRAS_TTL_MS = 120_000
@@ -187,6 +188,77 @@ window.__ModuleLoader__.load({
       return { kind: 'grok', error: typeof payload.reason === 'string' && payload.reason.length > 0 ? payload.reason : 'unavailable' }
     }
 
+    /** dsh-agy-link /status 快照 → 内部源形状；无账号/无额度数据 → null（隐藏该源）。 */
+    function normalizeAgyLink(payload) {
+      if (payload === null || typeof payload !== 'object') return null
+      const pool = payload.pool
+      if (pool === null || typeof pool !== 'object' || !Array.isArray(pool.accounts)) return null
+      const activeId = pool.resolvedActiveAccountIds?.google ?? pool.activeAccountIds?.google ?? pool.lastActiveAccountId
+      const accounts = []
+      for (const account of pool.accounts) {
+        if (account === null || typeof account !== 'object' || account.enabled === false) continue
+        const quotas = account.quotas
+        if (quotas === null || typeof quotas !== 'object') continue
+        const families = {}
+        for (const family of ['google', 'anthropic']) {
+          const raw = quotas[family]
+          if (raw === null || typeof raw !== 'object') continue
+          let remaining = typeof raw.remainingFraction === 'number' && Number.isFinite(raw.remainingFraction) ? raw.remainingFraction : undefined
+          let resetAt = typeof raw.resetTime === 'string' ? Date.parse(raw.resetTime) : NaN
+          const weekly = typeof raw.weeklyFraction === 'number' && Number.isFinite(raw.weeklyFraction) ? raw.weeklyFraction : undefined
+          const weeklyResetAt = typeof raw.weeklyResetTime === 'string' ? Date.parse(raw.weeklyResetTime) : NaN
+          // 只在没有顶层窗口数据时，才退回到按模型条目取最小值（仅周额度时避免误报出 5 小时额度行）。
+          if (remaining === undefined && weekly === undefined && Array.isArray(raw.models)) {
+            for (const model of raw.models) {
+              if (model === null || typeof model !== 'object') continue
+              if (typeof model.remainingFraction !== 'number' || !Number.isFinite(model.remainingFraction)) continue
+              if (remaining === undefined || model.remainingFraction < remaining) {
+                remaining = model.remainingFraction
+                const parsed = typeof model.resetTime === 'string' ? Date.parse(model.resetTime) : NaN
+                resetAt = Number.isFinite(parsed) ? parsed : NaN
+              } else if (!Number.isFinite(resetAt)) {
+                const parsed = typeof model.resetTime === 'string' ? Date.parse(model.resetTime) : NaN
+                if (Number.isFinite(parsed)) resetAt = parsed
+              }
+            }
+          }
+          if (remaining === undefined && weekly === undefined) continue
+          families[family] = {
+            ...(remaining !== undefined ? { remainingFraction: remaining } : {}),
+            ...(Number.isFinite(resetAt) ? { resetAt } : {}),
+            ...(weekly !== undefined ? { weeklyFraction: weekly } : {}),
+            ...(Number.isFinite(weeklyResetAt) ? { weeklyResetAt } : {}),
+          }
+        }
+        if (Object.keys(families).length === 0) continue
+        const name = (typeof account.email === 'string' && account.email.trim().length > 0 ? account.email.trim() : '') ||
+          (typeof account.alias === 'string' && account.alias.trim().length > 0 ? account.alias.trim() : '') ||
+          (typeof account.id === 'string' && account.id.length > 0 ? account.id : '账号')
+        accounts.push({
+          name,
+          id: typeof account.id === 'string' ? account.id : undefined,
+          selected: account.id === activeId,
+          quotas: families,
+        })
+      }
+      if (accounts.length === 0) return null
+      return { kind: 'antigravity', accounts }
+    }
+
+    /** 点「刷新」时顺手让 dsh-agy-link 回源刷新一次配额（失败不阻塞读取当前快照）。 */
+    async function requestAgyLinkQuotaRefresh() {
+      try {
+        await fetch('/plugins/agy-link/pool/refresh-quota', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', accept: 'application/json' },
+          body: '{}',
+        })
+      } catch {
+        // 忽略：仍读取当前快照。
+      }
+    }
+
     function traeLine(source) {
       const accounts = Array.isArray(source.accounts) ? source.accounts : []
       const chosen = accounts.find((account) => account.selected && Number.isFinite(account.credits)) ?? accounts.find((account) => Number.isFinite(account.credits))
@@ -214,6 +286,19 @@ window.__ModuleLoader__.load({
       return `Gemini 余${Math.round(Math.min(...fractions) * 100)}%`
     }
 
+    function agyLine(source) {
+      const accounts = Array.isArray(source.accounts) ? source.accounts : []
+      const chosen = accounts.find((account) => account.selected) ?? accounts[0]
+      if (chosen === undefined) return null
+      const values = []
+      for (const quota of Object.values(chosen.quotas ?? {})) {
+        if (Number.isFinite(quota.remainingFraction)) values.push(quota.remainingFraction)
+        if (Number.isFinite(quota.weeklyFraction)) values.push(quota.weeklyFraction)
+      }
+      if (values.length === 0) return null
+      return `Gemini 余${Math.round(Math.min(...values) * 100)}%`
+    }
+
     const SOURCE_TITLES = {
       'zcode-free': 'ZCode 免费 plan',
       'bigmodel-coding-plan': 'GLM Coding Plan',
@@ -223,6 +308,7 @@ window.__ModuleLoader__.load({
       workbuddy: 'WorkBuddy 积分',
       grok: 'Grok 额度',
       gemini: 'Gemini 额度',
+      antigravity: 'Gemini 额度（Antigravity）',
     }
 
     /** 判断某个源是否属于「当前会话模型」的计费链路。 */
@@ -234,11 +320,11 @@ window.__ModuleLoader__.load({
       const isTraeRoute = lowered.includes('trae')
       const isWorkbuddyRoute = lowered.includes('workbuddy')
       const isGrokRoute = lowered.includes('grok') || lowered.includes('xai')
-      const isGeminiRoute = lowered.includes('gemini') || lowered.includes('google')
+      const isGeminiRoute = lowered.includes('gemini') || lowered.includes('google') || lowered.includes('antigravity') || lowered.includes('agy')
       if (source.kind === 'trae') return isTraeRoute
       if (source.kind === 'workbuddy') return isWorkbuddyRoute
       if (source.kind === 'grok') return isGrokRoute
-      if (source.kind === 'gemini') return isGeminiRoute
+      if (source.kind === 'gemini' || source.kind === 'antigravity') return isGeminiRoute
       if (source.kind === 'deepseek-account' || source.kind === 'deepseek') return isDeepseekRoute
       if (source.kind === 'zcode-free' || source.kind === 'bigmodel-coding-plan') return isGlmRoute
       return true
@@ -432,6 +518,43 @@ window.__ModuleLoader__.load({
         if (rows.length === 0) return null
         return { headValue: minRemaining !== undefined ? `余 ${minRemaining}%` : null, rows }
       }
+      if (source.kind === 'antigravity') {
+        const accounts = Array.isArray(source.accounts) ? source.accounts : []
+        const rows = []
+        const multi = accounts.length > 1
+        for (const account of accounts) {
+          for (const [family, quota] of Object.entries(account.quotas ?? {})) {
+            const familyLabel = family === 'google' ? 'Gemini' : family === 'anthropic' ? 'Claude' : family
+            const windows = []
+            if (Number.isFinite(quota.remainingFraction)) windows.push({ label: '5 小时额度', fraction: quota.remainingFraction, resetAt: quota.resetAt })
+            if (Number.isFinite(quota.weeklyFraction)) windows.push({ label: '每周额度', fraction: quota.weeklyFraction, resetAt: quota.weeklyResetAt })
+            for (const win of windows) {
+              const remaining = Math.max(0, Math.min(100, Math.round(win.fraction * 100)))
+              const used = 100 - remaining
+              const detail = [`剩余 ${remaining}%`]
+              if (Number.isFinite(win.resetAt) && win.resetAt > 0) detail.push(formatReset(win.resetAt))
+              const labelParts = [familyLabel, win.label]
+              if (multi) labelParts.unshift(account.name)
+              if (account.selected) labelParts[labelParts.length - 1] += '（当前）'
+              rows.push({
+                dt: labelParts.join(' '),
+                dd: detail.join(' · '),
+                bar: used,
+                warn: used >= WARN_AT,
+              })
+            }
+          }
+        }
+        if (rows.length === 0) return null
+        const chosen = accounts.find((account) => account.selected) ?? accounts[0]
+        const values = []
+        for (const quota of Object.values(chosen.quotas ?? {})) {
+          if (Number.isFinite(quota.remainingFraction)) values.push(quota.remainingFraction)
+          if (Number.isFinite(quota.weeklyFraction)) values.push(quota.weeklyFraction)
+        }
+        const headPct = values.length > 0 ? Math.round(Math.min(...values) * 100) : undefined
+        return { headValue: headPct !== undefined ? `余 ${headPct}%` : null, rows }
+      }
       return null
     }
 
@@ -474,11 +597,18 @@ window.__ModuleLoader__.load({
           const pluginCfg = payload !== null && typeof payload === 'object' && payload.pluginSources !== null && typeof payload.pluginSources === 'object'
             ? payload.pluginSources
             : {}
-          const stale = refresh || extrasRef.current.at === 0 || now - extrasRef.current.at >= EXTRAS_TTL_MS
-          if (stale) {
-            const next = { ...extrasRef.current.map }
-            const jobs = []
-            const traeCfg = pluginCfg.trae ?? { enabled: true, region: 'cn' }
+            const stale = refresh || extrasRef.current.at === 0 || now - extrasRef.current.at >= EXTRAS_TTL_MS
+            if (stale) {
+              const next = { ...extrasRef.current.map }
+              const jobs = []
+              const agyLinkCfg = pluginCfg.agyLink ?? { enabled: true }
+              if (agyLinkCfg.enabled === true) {
+                if (refresh) await requestAgyLinkQuotaRefresh()
+                jobs.push(fetchSameOriginJson(EXTRA_ROUTES.agyLink()).then((value) => { next.agyLink = normalizeAgyLink(value) }))
+              } else {
+                delete next.agyLink
+              }
+              const traeCfg = pluginCfg.trae ?? { enabled: true, region: 'cn' }
             if (traeCfg.enabled === true) {
               jobs.push(fetchSameOriginJson(EXTRA_ROUTES.trae(traeCfg.region)).then((value) => { next.trae = normalizeTrae(value) }))
             } else {
@@ -544,7 +674,7 @@ window.__ModuleLoader__.load({
       const sources = useMemo(() => {
         const base = data !== undefined && data !== null && data.ok === true && Array.isArray(data.sources) ? data.sources : []
         const extraList = []
-        for (const key of ['trae', 'workbuddy', 'grok']) {
+        for (const key of ['trae', 'workbuddy', 'grok', 'agyLink']) {
           const value = extras[key]
           if (value !== undefined && value !== null) extraList.push(value)
         }
@@ -589,6 +719,7 @@ window.__ModuleLoader__.load({
           else if (source.kind === 'workbuddy') text = workbuddyLine(source)
           else if (source.kind === 'grok') text = grokLine(source)
           else if (source.kind === 'gemini') text = geminiLine(source)
+          else if (source.kind === 'antigravity') text = agyLine(source)
           if (text !== null && text !== undefined && text.length > 0) {
             lines.push({ source, text })
           }
