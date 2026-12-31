@@ -14,6 +14,7 @@ DSH（DeepSeek Harness）聊天输入栏的**额度信息 pill**：在 composer 
 | WorkBuddy 积分 | 已安装并启用的 `dsh-connect-workbuddy` 插件（同上） | `GET /plugins/dsh-connect-workbuddy/account-credits?region=cn` | 插件存在且有已登录账号 |
 | Grok 额度 | 已安装并启用的 `dsh-grok-kit` 插件（SuperGrok / X Premium OAuth 账号，同上） | `GET /plugins/dsh-grok-kit/quota` | 插件存在且已登录 |
 | Google Gemini（Antigravity）额度 | 已安装并启用的 `dsh-agy-link` 插件（Antigravity / agy CLI 账号池，同上；消费 Google AI Plus/Pro 等订阅的 Antigravity 周额度） | `GET /plugins/agy-link/status`（读取 `pool.accounts[].quotas.google` 的 `remainingFraction` / `weeklyFraction`） | 插件存在且有已登录账号及配额数据 |
+| Gemini App 额度 | 已安装并启用的 `dsh-agy-link` 插件的 **Gemini App（Task Mode）实验通道**（设置 → 插件 → Antigravity → Experimental 开启，需本机 Gemini 桌面端并添加账号；消费 Gemini App 桶额度，与 Antigravity 桶独立） | `GET /plugins/agy-link/gemini-app/status`（读取 `accountCapabilities[].usageLimits` 的 `currentPercent` / `weeklyPercent`，换算为剩余比例；同时展示模型组目录 Helium / Neon / Carbon / Hydrogen (Task)） | 通道已开启且账号已探到用量数据 |
 | Google Gemini 额度 | 本机 Gemini CLI 的 OAuth 凭据 `~/.gemini/oauth_creds.json`（Host 读取并自动刷新 access_token，不回写文件） | `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`（Code Assist 内部接口，非公开文档；项目 id 优先 `geminiProject`/环境变量，否则 `loadCodeAssist` 自动解析） | 存在凭据文件且账号有可用配额桶 |
 
 展示规则：pill 只显示与**当前会话模型计费链路**相关的源（DeepSeek 模型只看 DeepSeek，GLM/ZCode 模型只看 GLM 体系，Trae / WorkBuddy / Grok / Gemini 各按 provider 名匹配）；模型路由未知时退回显示全部源。某个源拉取失败时该源显示 ⚠ 行，不会整颗消失。插件类源（Trae / WorkBuddy / Grok）客户端侧缓存 120s，点击「刷新」或切换模型时立即重取。
@@ -55,6 +56,7 @@ git clone https://github.com/luo-jacky/dsh-quota-pill.git $env:USERPROFILE\Docum
     workbuddyRegion: 'cn'  # WorkBuddy 区域：cn / global
     grok: true             # 显示 Grok 额度源（读 dsh-grok-kit 路由）
     agyLink: true          # 显示 Gemini（Antigravity）额度源（读 dsh-agy-link 的 /plugins/agy-link/status）
+    geminiApp: true        # 显示 Gemini App（Task Mode）额度源（读 dsh-agy-link 的 /plugins/agy-link/gemini-app/status）
     gemini: true           # 显示 Google Gemini 额度源（读 Gemini CLI OAuth 凭据）
     geminiOauthFile: ''    # Gemini CLI OAuth 凭据路径（留空 = ~/.gemini/oauth_creds.json）
     geminiProject: ''      # Gemini Cloud Code 项目 id（留空 = 环境变量 / loadCodeAssist 自动解析）

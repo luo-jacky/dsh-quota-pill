@@ -46,6 +46,7 @@ window.__ModuleLoader__.load({
       workbuddy: (region) => `/plugins/dsh-connect-workbuddy/account-credits?region=${encodeURIComponent(region || 'cn')}`,
       grok: () => '/plugins/dsh-grok-kit/quota',
       agyLink: () => '/plugins/agy-link/status',
+      geminiApp: () => '/plugins/agy-link/gemini-app/status',
     }
     /** 插件额度源客户端缓存时长：插件额度上游多按账号逐个回源，轮询不必每次都打。 */
     const EXTRAS_TTL_MS = 120_000
@@ -85,6 +86,14 @@ window.__ModuleLoader__.load({
 
     /** 窗口占用超过该百分比时数值用告警色。 */
     const WARN_AT = 80
+
+    /** Gemini App（Task Mode）通道的模型组目录（对齐 dsh-agy-link 内置目录，上下文均为 1M）。 */
+    const GEMINI_APP_MODEL_GROUPS = [
+      { id: 'gemini-helium', name: 'Gemini Helium (Task)', category: '日常帮助' },
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon (Task)', category: '更深入的分析' },
+      { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon (Task)', category: '代码和复杂工作' },
+      { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (Task)', category: '日常帮助（旧版）' },
+    ]
 
     function currencySymbol(currency) {
       if (currency === 'CNY') return '¥'
@@ -245,6 +254,60 @@ window.__ModuleLoader__.load({
       return { kind: 'antigravity', accounts }
     }
 
+    /**
+     * dsh-agy-link /gemini-app/status 快照 → 内部源形状。
+     * 额度在 accountCapabilities[id].usageLimits（currentPercent/weeklyPercent 为已用百分比）；
+     * 通道未开启（enabled:false）或无带额度的账号 → null（隐藏该源）。
+     */
+    function normalizeGeminiApp(payload) {
+      if (payload === null || typeof payload !== 'object' || payload.enabled !== true) return null
+      const pool = payload.pool
+      if (pool === null || typeof pool !== 'object' || !Array.isArray(pool.accounts)) return null
+      const caps = payload.accountCapabilities !== null && typeof payload.accountCapabilities === 'object' ? payload.accountCapabilities : {}
+      const accounts = []
+      for (const account of pool.accounts) {
+        if (account === null || typeof account !== 'object' || account.enabled === false) continue
+        // 与 dsh-agy-link 客户端同规则：独立 profile 账号只认自己的 capabilities，共享账号可退回根 capabilities。
+        const cap = Object.prototype.hasOwnProperty.call(caps, account.id)
+          ? (caps[account.id] ?? null)
+          : (account.profileDir ? null : (payload.capabilities ?? null))
+        const limits = cap !== null && typeof cap === 'object' ? cap.usageLimits : undefined
+        if (limits === undefined || limits === null || typeof limits !== 'object') continue
+        const currentPct = typeof limits.currentPercent === 'number' && Number.isFinite(limits.currentPercent) ? limits.currentPercent : undefined
+        const weeklyPct = typeof limits.weeklyPercent === 'number' && Number.isFinite(limits.weeklyPercent) ? limits.weeklyPercent : undefined
+        if (currentPct === undefined && weeklyPct === undefined) continue
+        const currentResetAt = Date.parse(typeof limits.currentResetText === 'string' ? limits.currentResetText : '')
+        const weeklyResetAt = Date.parse(typeof limits.weeklyResetText === 'string' ? limits.weeklyResetText : '')
+        const models = Array.isArray(limits.availableModels) && limits.availableModels.length > 0
+          ? limits.availableModels
+          : (Array.isArray(cap.availableModels) && cap.availableModels.length > 0
+            ? cap.availableModels
+            : (Array.isArray(account.availableModels) && account.availableModels.length > 0 ? account.availableModels : undefined))
+        accounts.push({
+          name: (typeof account.email === 'string' && account.email.trim().length > 0 ? account.email.trim() : '') ||
+            (typeof account.alias === 'string' && account.alias.trim().length > 0 ? account.alias.trim() : '') ||
+            (typeof account.id === 'string' && account.id.length > 0 ? account.id : '账号'),
+          id: typeof account.id === 'string' ? account.id : undefined,
+          selected: typeof account.id === 'string' && account.id === pool.activeAccountId,
+          driverKind: typeof account.driverKind === 'string' ? account.driverKind : undefined,
+          taskMode: cap.taskMode === true,
+          quotas: {
+            google: {
+              ...(currentPct !== undefined ? { remainingFraction: Math.max(0, Math.min(1, (100 - currentPct) / 100)) } : {}),
+              ...(Number.isFinite(currentResetAt) ? { resetAt: currentResetAt } : {}),
+              ...(typeof limits.currentResetText === 'string' ? { resetText: limits.currentResetText } : {}),
+              ...(weeklyPct !== undefined ? { weeklyFraction: Math.max(0, Math.min(1, (100 - weeklyPct) / 100)) } : {}),
+              ...(Number.isFinite(weeklyResetAt) ? { weeklyResetAt } : {}),
+              ...(typeof limits.weeklyResetText === 'string' ? { weeklyResetText: limits.weeklyResetText } : {}),
+            },
+          },
+          models,
+        })
+      }
+      if (accounts.length === 0) return null
+      return { kind: 'geminiApp', accounts }
+    }
+
     /** 点「刷新」时顺手让 dsh-agy-link 回源刷新一次配额（失败不阻塞读取当前快照）。 */
     async function requestAgyLinkQuotaRefresh() {
       try {
@@ -299,6 +362,19 @@ window.__ModuleLoader__.load({
       return `Gemini 余${Math.round(Math.min(...values) * 100)}%`
     }
 
+    function geminiAppLine(source) {
+      const accounts = Array.isArray(source.accounts) ? source.accounts : []
+      const chosen = accounts.find((account) => account.selected) ?? accounts[0]
+      if (chosen === undefined) return null
+      const values = []
+      for (const quota of Object.values(chosen.quotas ?? {})) {
+        if (Number.isFinite(quota.remainingFraction)) values.push(quota.remainingFraction)
+        if (Number.isFinite(quota.weeklyFraction)) values.push(quota.weeklyFraction)
+      }
+      if (values.length === 0) return null
+      return `Gemini App 余${Math.round(Math.min(...values) * 100)}%`
+    }
+
     const SOURCE_TITLES = {
       'zcode-free': 'ZCode 免费 plan',
       'bigmodel-coding-plan': 'GLM Coding Plan',
@@ -309,6 +385,7 @@ window.__ModuleLoader__.load({
       grok: 'Grok 额度',
       gemini: 'Gemini 额度',
       antigravity: 'Gemini 额度（Antigravity）',
+      geminiApp: 'Gemini App 额度',
     }
 
     /** 判断某个源是否属于「当前会话模型」的计费链路。 */
@@ -555,6 +632,44 @@ window.__ModuleLoader__.load({
         const headPct = values.length > 0 ? Math.round(Math.min(...values) * 100) : undefined
         return { headValue: headPct !== undefined ? `余 ${headPct}%` : null, rows }
       }
+      if (source.kind === 'geminiApp') {
+        const accounts = Array.isArray(source.accounts) ? source.accounts : []
+        const rows = []
+        const multi = accounts.length > 1
+        for (const account of accounts) {
+          const quota = account.quotas?.google ?? {}
+          const windows = []
+          if (Number.isFinite(quota.remainingFraction)) windows.push({ label: '5 小时额度', fraction: quota.remainingFraction, resetAt: quota.resetAt, resetText: quota.resetText })
+          if (Number.isFinite(quota.weeklyFraction)) windows.push({ label: '每周额度', fraction: quota.weeklyFraction, resetAt: quota.weeklyResetAt, resetText: quota.weeklyResetText })
+          for (const win of windows) {
+            const remaining = Math.max(0, Math.min(100, Math.round(win.fraction * 100)))
+            const used = 100 - remaining
+            const detail = [`剩余 ${remaining}%`]
+            if (Number.isFinite(win.resetAt) && win.resetAt > 0) detail.push(formatReset(win.resetAt))
+            else if (typeof win.resetText === 'string' && win.resetText.trim().length > 0) detail.push(`重置 ${win.resetText.trim()}`)
+            const labelParts = ['Gemini App', win.label]
+            if (multi) labelParts.splice(1, 0, account.name)
+            if (account.selected) labelParts[labelParts.length - 1] += '（当前）'
+            rows.push({ dt: labelParts.join(' '), dd: detail.join(' · '), bar: used, warn: used >= WARN_AT })
+          }
+          // 模型组与模型：按 dsh-agy-link 目录展示可用性（账号目录为空时视为全组可用）。
+          const available = Array.isArray(account.models) && account.models.length > 0 ? new Set(account.models.map((m) => String(m).toLowerCase())) : null
+          const groupText = GEMINI_APP_MODEL_GROUPS
+            .map((group) => available === null || available.has(group.id) ? group.name : `${group.name}（不可用）`)
+            .join(' · ')
+          rows.push({ dt: multi ? `${account.name} 模型组` : '模型组', dd: groupText })
+          if (account.taskMode === true) rows.push({ dt: multi ? `${account.name} 状态` : '通道状态', dd: 'Task 模式已连接（1M 上下文）' })
+        }
+        if (rows.length === 0) return null
+        const chosen = accounts.find((account) => account.selected) ?? accounts[0]
+        const values = []
+        for (const quota of Object.values(chosen.quotas ?? {})) {
+          if (Number.isFinite(quota.remainingFraction)) values.push(quota.remainingFraction)
+          if (Number.isFinite(quota.weeklyFraction)) values.push(quota.weeklyFraction)
+        }
+        const headPct = values.length > 0 ? Math.round(Math.min(...values) * 100) : undefined
+        return { headValue: headPct !== undefined ? `余 ${headPct}%` : null, rows }
+      }
       return null
     }
 
@@ -607,6 +722,12 @@ window.__ModuleLoader__.load({
                 jobs.push(fetchSameOriginJson(EXTRA_ROUTES.agyLink()).then((value) => { next.agyLink = normalizeAgyLink(value) }))
               } else {
                 delete next.agyLink
+              }
+              const geminiAppCfg = pluginCfg.geminiApp ?? { enabled: true }
+              if (geminiAppCfg.enabled === true) {
+                jobs.push(fetchSameOriginJson(EXTRA_ROUTES.geminiApp()).then((value) => { next.geminiApp = normalizeGeminiApp(value) }))
+              } else {
+                delete next.geminiApp
               }
               const traeCfg = pluginCfg.trae ?? { enabled: true, region: 'cn' }
             if (traeCfg.enabled === true) {
@@ -674,7 +795,7 @@ window.__ModuleLoader__.load({
       const sources = useMemo(() => {
         const base = data !== undefined && data !== null && data.ok === true && Array.isArray(data.sources) ? data.sources : []
         const extraList = []
-        for (const key of ['trae', 'workbuddy', 'grok', 'agyLink']) {
+        for (const key of ['trae', 'workbuddy', 'grok', 'agyLink', 'geminiApp']) {
           const value = extras[key]
           if (value !== undefined && value !== null) extraList.push(value)
         }
@@ -720,6 +841,7 @@ window.__ModuleLoader__.load({
           else if (source.kind === 'grok') text = grokLine(source)
           else if (source.kind === 'gemini') text = geminiLine(source)
           else if (source.kind === 'antigravity') text = agyLine(source)
+          else if (source.kind === 'geminiApp') text = geminiAppLine(source)
           if (text !== null && text !== undefined && text.length > 0) {
             lines.push({ source, text })
           }

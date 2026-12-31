@@ -69,6 +69,8 @@ const DEFAULT_CONFIG = Object.freeze({
   grok: true,
   /** 是否显示 Google Gemini（Antigravity / dsh-agy-link）额度源；额度由客户端经 /plugins/agy-link/status 读取。 */
   agyLink: true,
+  /** 是否显示 Gemini App（Task Mode）额度源；额度由客户端经 /plugins/agy-link/gemini-app/status 读取。 */
+  geminiApp: true,
   /** 是否显示 Google Gemini 额度源（读 Gemini CLI 的 OAuth 凭据，走 Code Assist retrieveUserQuota）。 */
   gemini: true,
   /** Gemini CLI OAuth 凭据文件路径（留空 = ~/.gemini/oauth_creds.json）。 */
@@ -98,6 +100,7 @@ export function resolveConfig(raw) {
   if (typeof out.workbuddyRegion !== 'string' || out.workbuddyRegion.trim() === '') out.workbuddyRegion = DEFAULT_CONFIG.workbuddyRegion
   if (typeof out.grok !== 'boolean') out.grok = DEFAULT_CONFIG.grok
   if (typeof out.agyLink !== 'boolean') out.agyLink = DEFAULT_CONFIG.agyLink
+  if (typeof out.geminiApp !== 'boolean') out.geminiApp = DEFAULT_CONFIG.geminiApp
   if (typeof out.gemini !== 'boolean') out.gemini = DEFAULT_CONFIG.gemini
   if (typeof out.geminiOauthFile !== 'string') out.geminiOauthFile = DEFAULT_CONFIG.geminiOauthFile
   if (typeof out.geminiProject !== 'string') out.geminiProject = DEFAULT_CONFIG.geminiProject
@@ -693,6 +696,7 @@ function createSummaryService(config, log, getAccount) {
         workbuddy: { enabled: config.workbuddy === true, region: config.workbuddyRegion },
         grok: { enabled: config.grok === true },
         agyLink: { enabled: config.agyLink === true },
+        geminiApp: { enabled: config.geminiApp === true },
       },
     }
   }
