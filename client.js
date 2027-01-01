@@ -47,6 +47,8 @@ window.__ModuleLoader__.load({
       grok: () => '/plugins/dsh-grok-kit/quota',
       agyLink: () => '/plugins/agy-link/status',
       geminiApp: () => '/plugins/agy-link/gemini-app/status',
+      geminiWebStatus: () => '/api/gemini-web/status',
+      geminiWebUsage: (force) => `/api/gemini-web/usage${force ? '?force=1' : ''}`,
     }
     /** 插件额度源客户端缓存时长：插件额度上游多按账号逐个回源，轮询不必每次都打。 */
     const EXTRAS_TTL_MS = 120_000
@@ -306,6 +308,48 @@ window.__ModuleLoader__.load({
       }
       if (accounts.length === 0) return null
       return { kind: 'geminiApp', accounts }
+    }
+
+    /** dsh-gemini-web 渠道与模型组目录（浏览器自动化路径，不依赖 Gemini.exe 桌面端）。 */
+    const GEMINI_WEB_MODEL_GROUPS = [
+      'AI Studio 1M：Hydrogen · Flash · Flash-Lite · Neon(PRO)',
+      'Gemini 官网：Chat · Task(PRO)',
+      'Flow：Nano Banana 2.1(0点) · Omni',
+    ]
+
+    /**
+     * dsh-gemini-web /api/gemini-web/usage（或 /status 内的 cachedUsage）→ geminiApp 源形状。
+     * geminiUsedPct / geminiWeeklyPct 为已用百分比；无有效额度数据 → null（隐藏该源）。
+     */
+    function normalizeGeminiWebUsage(usage, meta) {
+      if (usage === null || typeof usage !== 'object' || usage.ok !== true) return null
+      const usedPct = typeof usage.geminiUsedPct === 'number' && Number.isFinite(usage.geminiUsedPct) ? usage.geminiUsedPct : undefined
+      const weeklyPct = typeof usage.geminiWeeklyPct === 'number' && Number.isFinite(usage.geminiWeeklyPct) ? usage.geminiWeeklyPct : undefined
+      const flowCredits = typeof usage.flowCredits === 'number' && Number.isFinite(usage.flowCredits) ? usage.flowCredits : undefined
+      if (usedPct === undefined && weeklyPct === undefined && flowCredits === undefined) return null
+      const resetText = typeof usage.geminiResetTime === 'string' ? usage.geminiResetTime.trim() : ''
+      const resetAt = Date.parse(resetText)
+      return {
+        kind: 'geminiApp',
+        sourceLabel: 'dsh-gemini-web',
+        plan: typeof usage.geminiPlan === 'string' && usage.geminiPlan.trim().length > 0 ? usage.geminiPlan.trim() : undefined,
+        channel: typeof meta?.activeChannel === 'string' ? meta.activeChannel : undefined,
+        flowCredits,
+        flowResetText: typeof usage.flowResetTime === 'string' ? usage.flowResetTime.trim() : '',
+        flowResetPeriod: typeof usage.flowResetPeriod === 'string' ? usage.flowResetPeriod.trim() : '',
+        accounts: [{
+          name: 'Gemini Web',
+          selected: true,
+          quotas: {
+            google: {
+              ...(usedPct !== undefined ? { remainingFraction: Math.max(0, Math.min(1, (100 - usedPct) / 100)) } : {}),
+              ...(Number.isFinite(resetAt) ? { resetAt } : {}),
+              ...(resetText.length > 0 ? { resetText } : {}),
+              ...(weeklyPct !== undefined ? { weeklyFraction: Math.max(0, Math.min(1, (100 - weeklyPct) / 100)) } : {}),
+            },
+          },
+        }],
+      }
     }
 
     /** 点「刷新」时顺手让 dsh-agy-link 回源刷新一次配额（失败不阻塞读取当前快照）。 */
@@ -636,6 +680,7 @@ window.__ModuleLoader__.load({
         const accounts = Array.isArray(source.accounts) ? source.accounts : []
         const rows = []
         const multi = accounts.length > 1
+        const isWebPlugin = source.sourceLabel === 'dsh-gemini-web'
         for (const account of accounts) {
           const quota = account.quotas?.google ?? {}
           const windows = []
@@ -649,16 +694,30 @@ window.__ModuleLoader__.load({
             else if (typeof win.resetText === 'string' && win.resetText.trim().length > 0) detail.push(`重置 ${win.resetText.trim()}`)
             const labelParts = ['Gemini App', win.label]
             if (multi) labelParts.splice(1, 0, account.name)
-            if (account.selected) labelParts[labelParts.length - 1] += '（当前）'
+            if (account.selected && !isWebPlugin) labelParts[labelParts.length - 1] += '（当前）'
             rows.push({ dt: labelParts.join(' '), dd: detail.join(' · '), bar: used, warn: used >= WARN_AT })
           }
-          // 模型组与模型：按 dsh-agy-link 目录展示可用性（账号目录为空时视为全组可用）。
-          const available = Array.isArray(account.models) && account.models.length > 0 ? new Set(account.models.map((m) => String(m).toLowerCase())) : null
-          const groupText = GEMINI_APP_MODEL_GROUPS
-            .map((group) => available === null || available.has(group.id) ? group.name : `${group.name}（不可用）`)
-            .join(' · ')
-          rows.push({ dt: multi ? `${account.name} 模型组` : '模型组', dd: groupText })
-          if (account.taskMode === true) rows.push({ dt: multi ? `${account.name} 状态` : '通道状态', dd: 'Task 模式已连接（1M 上下文）' })
+          if (isWebPlugin) {
+            if (Number.isFinite(source.flowCredits)) {
+              const flowDetail = [`剩余 ${source.flowCredits} 点`]
+              if (source.flowResetPeriod) flowDetail.push(source.flowResetPeriod)
+              else if (source.flowResetTime) flowDetail.push(`重置 ${source.flowResetTime}`)
+              rows.push({ dt: 'Google Flow 点数', dd: flowDetail.join(' · ') })
+            }
+            const metaParts = ['dsh-gemini-web']
+            if (source.plan) metaParts.push(source.plan)
+            if (source.channel && source.channel !== 'none') metaParts.push(`通道 ${source.channel}`)
+            rows.push({ dt: '来源', dd: metaParts.join(' · ') })
+            rows.push({ dt: '模型组', dd: GEMINI_WEB_MODEL_GROUPS.join(' ｜ ') })
+          } else {
+            // 模型组与模型：按 dsh-agy-link 目录展示可用性（账号目录为空时视为全组可用）。
+            const available = Array.isArray(account.models) && account.models.length > 0 ? new Set(account.models.map((m) => String(m).toLowerCase())) : null
+            const groupText = GEMINI_APP_MODEL_GROUPS
+              .map((group) => available === null || available.has(group.id) ? group.name : `${group.name}（不可用）`)
+              .join(' · ')
+            rows.push({ dt: multi ? `${account.name} 模型组` : '模型组', dd: groupText })
+            if (account.taskMode === true) rows.push({ dt: multi ? `${account.name} 状态` : '通道状态', dd: 'Task 模式已连接（1M 上下文）' })
+          }
         }
         if (rows.length === 0) return null
         const chosen = accounts.find((account) => account.selected) ?? accounts[0]
@@ -725,7 +784,26 @@ window.__ModuleLoader__.load({
               }
               const geminiAppCfg = pluginCfg.geminiApp ?? { enabled: true }
               if (geminiAppCfg.enabled === true) {
-                jobs.push(fetchSameOriginJson(EXTRA_ROUTES.geminiApp()).then((value) => { next.geminiApp = normalizeGeminiApp(value) }))
+                jobs.push((async () => {
+                  const agyGapp = normalizeGeminiApp(await fetchSameOriginJson(EXTRA_ROUTES.geminiApp()))
+                  if (agyGapp !== null) {
+                    next.geminiApp = agyGapp
+                    return
+                  }
+                  // 兜底：若 dsh-agy-link Gemini App 桌面通道未启用，则读 dsh-gemini-web 状态缓存；
+                  // 仅在手动刷新且浏览器通道在线时回源 /usage?force=1，避免后台轮询频繁开标签页。
+                  const webStatus = await fetchSameOriginJson(EXTRA_ROUTES.geminiWebStatus())
+                  if (webStatus !== null && typeof webStatus === 'object') {
+                    let webUsage = webStatus.cachedUsage
+                    if (refresh && webStatus.activeChannel && webStatus.activeChannel !== 'none') {
+                      const fresh = await fetchSameOriginJson(EXTRA_ROUTES.geminiWebUsage(true))
+                      if (fresh !== null && fresh.ok === true) webUsage = fresh
+                    }
+                    next.geminiApp = normalizeGeminiWebUsage(webUsage, webStatus)
+                  } else {
+                    next.geminiApp = null
+                  }
+                })())
               } else {
                 delete next.geminiApp
               }
